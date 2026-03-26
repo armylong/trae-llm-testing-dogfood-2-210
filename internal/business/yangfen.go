@@ -107,6 +107,29 @@ func (b *yangfenBusiness) Transfer(ctx context.Context, fromUid, toUid string, a
 		return fmt.Errorf("不能转给自己")
 	}
 
+	lockKey := fmt.Sprintf("yangfen:lock:%s", fromUid)
+	lockValue := strconv.FormatInt(time.Now().UnixNano(), 10)
+	lockTTL := 10 * time.Second
+
+	// 使用重试机制获取锁，确保并发请求能排队处理
+	maxRetries := 50
+	retryDelay := 20 * time.Millisecond
+	locked := false
+
+	for i := 0; i < maxRetries; i++ {
+		ok, err := webcache.RedisClient.SetNX(ctx, lockKey, lockValue, lockTTL).Result()
+		if err == nil && ok {
+			locked = true
+			break
+		}
+		time.Sleep(retryDelay)
+	}
+
+	if !locked {
+		return fmt.Errorf("系统繁忙，请稍后重试")
+	}
+	defer webcache.RedisClient.Del(ctx, lockKey)
+
 	b.checkAndClearExpired(ctx, fromUid)
 	b.checkAndClearExpired(ctx, toUid)
 
