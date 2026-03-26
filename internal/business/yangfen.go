@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/armylong/trae-llm-testing-dogfood-2-210/internal/common/webcache"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -15,6 +16,31 @@ const (
 	YangfenTransactionKey = "yangfen:transactions:"
 	YangfenExpireKey      = "yangfen:expire:"
 )
+
+var consumeScript = redis.NewScript(`
+	local balance = tonumber(redis.call('GET', KEYS[1])) or 0
+	local amount = tonumber(ARGV[1])
+	if balance < amount then
+		return {-1, balance}
+	end
+	local newBalance = balance - amount
+	redis.call('SET', KEYS[1], newBalance)
+	return {newBalance, balance}
+`)
+
+var transferScript = redis.NewScript(`
+	local fromBalance = tonumber(redis.call('GET', KEYS[1])) or 0
+	local toBalance = tonumber(redis.call('GET', KEYS[2])) or 0
+	local amount = tonumber(ARGV[1])
+	if fromBalance < amount then
+		return {-1, fromBalance, toBalance}
+	end
+	local newFromBalance = fromBalance - amount
+	local newToBalance = toBalance + amount
+	redis.call('SET', KEYS[1], newFromBalance)
+	redis.call('SET', KEYS[2], newToBalance)
+	return {newFromBalance, newToBalance, fromBalance, toBalance}
+`)
 
 type yangfenBusiness struct{}
 
@@ -81,13 +107,18 @@ func (b *yangfenBusiness) Consume(ctx context.Context, uid string, amount int) e
 
 	b.checkAndClearExpired(ctx, uid)
 
-	balance, _ := b.GetBalance(ctx, uid)
-	if balance < amount {
-		return fmt.Errorf("余额不足")
+	balanceKey := b.getBalanceKey(uid)
+
+	result, err := consumeScript.Run(ctx, webcache.RedisClient, []string{balanceKey}, amount).Result()
+	if err != nil {
+		return err
 	}
 
-	newBalance := balance - amount
-	webcache.RedisClient.Set(ctx, b.getBalanceKey(uid), strconv.Itoa(newBalance), 0)
+	values := result.([]interface{})
+	newBalance := int(values[0].(int64))
+	if newBalance < 0 {
+		return fmt.Errorf("余额不足")
+	}
 
 	bonusRate := 1
 	if amount >= 100 {
@@ -110,17 +141,20 @@ func (b *yangfenBusiness) Transfer(ctx context.Context, fromUid, toUid string, a
 	b.checkAndClearExpired(ctx, fromUid)
 	b.checkAndClearExpired(ctx, toUid)
 
-	fromBalance, _ := b.GetBalance(ctx, fromUid)
-	if fromBalance < amount {
-		return fmt.Errorf("余额不足")
+	fromKey := b.getBalanceKey(fromUid)
+	toKey := b.getBalanceKey(toUid)
+
+	result, err := transferScript.Run(ctx, webcache.RedisClient, []string{fromKey, toKey}, amount).Result()
+	if err != nil {
+		return err
 	}
 
-	newFromBalance := fromBalance - amount
-	webcache.RedisClient.Set(ctx, b.getBalanceKey(fromUid), strconv.Itoa(newFromBalance), 0)
-
-	toBalance, _ := b.GetBalance(ctx, toUid)
-	newToBalance := toBalance + amount
-	webcache.RedisClient.Set(ctx, b.getBalanceKey(toUid), strconv.Itoa(newToBalance), 0)
+	values := result.([]interface{})
+	newFromBalance := int(values[0].(int64))
+	if newFromBalance < 0 {
+		return fmt.Errorf("余额不足")
+	}
+	newToBalance := int(values[1].(int64))
 
 	b.addTransaction(ctx, fromUid, "transfer_out", amount, newFromBalance, fmt.Sprintf("转出给%s", toUid))
 	b.addTransaction(ctx, toUid, "transfer_in", amount, newToBalance, fmt.Sprintf("从%s转入", fromUid))
